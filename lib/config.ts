@@ -46,6 +46,39 @@ export const SCOPES = {
 
 export const ALL_SCOPES = [SCOPES.read, SCOPES.write]
 
+/** Turns that look disabled in an environment variable. Anything else keeps the feature on. */
+const DISABLED_VALUES = new Set(['off', 'false', '0', 'no', 'disabled'])
+
+/**
+ * Extended bearer authentication: accept a NetEase `MUSIC_U` cookie value as the
+ * Authorization bearer token. On by default so a self-hosted deployment can be driven
+ * with the session cookie the user already has; `NCM_BEARER_MUSIC_U_AUTH=off` closes
+ * the branch completely, leaving only the JWE access-token path.
+ */
+export function bearerMusicUAuthEnabled(): boolean {
+  const raw = firstNonEmpty(process.env.NCM_BEARER_MUSIC_U_AUTH)
+  if (!raw) return true
+  return !DISABLED_VALUES.has(raw.toLowerCase())
+}
+
+/**
+ * Scopes granted to a `MUSIC_U` bearer token. Defaults to both, because the token *is*
+ * the account already; set `NCM_BEARER_MUSIC_U_SCOPES=ncm:read` to keep such clients
+ * read-only. Unknown names are ignored, and a value that names no known scope falls back
+ * to the default rather than locking the feature out on a typo.
+ */
+export function bearerMusicUScopes(): string[] {
+  const raw = firstNonEmpty(process.env.NCM_BEARER_MUSIC_U_SCOPES)
+  if (!raw) return [...ALL_SCOPES]
+  const parsed = raw
+    .split(/[,\s]+/)
+    .map((scope) => scope.trim().toLowerCase())
+    .filter((scope): scope is (typeof ALL_SCOPES)[number] =>
+      (ALL_SCOPES as readonly string[]).includes(scope),
+    )
+  return parsed.length > 0 ? Array.from(new Set(parsed)) : [...ALL_SCOPES]
+}
+
 export const TOKEN_TTL_SECONDS = Number(process.env.NCM_TOKEN_TTL_SECONDS ?? 3600)
 export const REFRESH_TTL_SECONDS = Number(process.env.NCM_REFRESH_TTL_SECONDS ?? 60 * 60 * 24 * 30)
 export const AUTH_REQUEST_TTL_SECONDS = 600
