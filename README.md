@@ -65,6 +65,8 @@ Set these in the Vercel project, then deploy:
 | `NCM_TOOLSETS` | no | e.g. `search,music,discover`; default `all` |
 | `NCM_DISABLED_TOOLS` | no | tool names to hide, e.g. `ncm_listen_stats,ncm_yunbei`; empty by default (see [Tool denylist](#tool-denylist)) |
 | `NCM_BLOCKED_RAW_ENDPOINTS` | no | endpoints `ncm_raw` refuses, e.g. `digitalAlbum_ordering`; default blocks identity mutation and money-spending endpoints (see [Raw endpoint blocklist](#raw-endpoint-blocklist)) |
+| `NCM_BEARER_MUSIC_U_AUTH` | no | `off` disables [Bearer MUSIC_U extended authentication](#bearer-music-u-extended-authentication); default on |
+| `NCM_BEARER_MUSIC_U_SCOPES` | no | scopes granted to a `MUSIC_U` bearer; default `ncm:read,ncm:write` |
 | `MCP_PUBLIC_ORIGIN` | no | only for a custom domain |
 | `NCM_FALLBACK_RANDOM_CN_IP` | no | see [FakeIP](#fakeip) |
 
@@ -99,6 +101,66 @@ On first use the client opens a browser tab. Sign in, and the tab closes itself.
 npx @modelcontextprotocol/inspector --cli https://<your-deployment>/mcp --transport http \
   --method tools/list
 ```
+
+---
+
+## Bearer MUSIC_U extended authentication
+
+The OAuth 2.1 flow above is unchanged: it still issues the compact JWE access token, and a token with that shape is always verified by the existing JWE verifier. On top of it, this server also accepts a NetEase `MUSIC_U` cookie value directly as the bearer token. That is meant for a deployment you own: copy the cookie from a signed-in browser session and use it as the whole credential, with no client registration, no authorize/token round trip, and no refresh token.
+
+```http
+Authorization: Bearer <MUSIC_U>
+```
+
+In the browser, the value is under DevTools → Application → Cookies → `music.163.com` → `MUSIC_U`.
+
+An HTTP MCP client entry that sends the header itself:
+
+```json
+{
+  "mcpServers": {
+    "netease-cloud-music": {
+      "type": "http",
+      "url": "https://<your-deployment>/mcp",
+      "headers": {
+        "Authorization": "Bearer <MUSIC_U>"
+      }
+    }
+  }
+}
+```
+
+Or with `curl`:
+
+```bash
+curl https://<your-deployment>/mcp \
+  -H 'Authorization: Bearer <MUSIC_U>' \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+How the two credential kinds are told apart:
+
+- A token with the compact-JWE shape — five dot-separated base64url segments (the encrypted-key segment is empty for this server's `dir` tokens) — always goes to the existing JWE verifier. A failure stays a `401`; it never falls back to the cookie interpretation.
+- Only a token that is **not** JWE-shaped is considered a `MUSIC_U`. It must be 32–1024 characters of base64url/hex (optional `=` padding); anything else is `401 invalid_token`.
+- The cookie becomes `MUSIC_U=<value>` in the request jar. Everything downstream behaves exactly as it does for a JWE token: the `ncm:read` / `ncm:write` scope checks, the `insufficient_scope` step-up challenge on curated writes, `ncm_raw`, the per-caller FakeIP, and the tools themselves.
+- The uid is not known during authentication and no upstream call is made there. The existing resolver reads it lazily from NetEase (`user_account`) the first time a tool needs the account id.
+- The value is never logged or echoed in an error. `401` responses keep the usual `WWW-Authenticate` challenge with `resource_metadata`, so OAuth clients that discover the flow from a challenge are unaffected. `GET /healthz` is unchanged.
+
+Configuration:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `NCM_BEARER_MUSIC_U_AUTH` | on | `off` closes the branch entirely. OAuth/JWE keeps working; a `MUSIC_U` bearer then gets the same `401 invalid_token` as any unknown token. |
+| `NCM_BEARER_MUSIC_U_SCOPES` | `ncm:read,ncm:write` | Scopes granted to a `MUSIC_U` bearer. `ncm:read` is required for any request. Set `ncm:read` alone to make cookie-based clients read-only; write tools then answer `403 insufficient_scope` with the usual challenge. This is deployment-wide because the server is stateless and does not mint a per-token scope set in this mode. |
+
+Risks:
+
+- `MUSIC_U` is equivalent to the account password. Anyone holding it can act as that account, including writes when `ncm:write` is granted. Treat it as a secret, never put it in a URL, and only use this mode on a deployment you control.
+- HTTPS is not optional in practice: the header travels on every request.
+- There is no server-side session store, so one `MUSIC_U` bearer cannot be revoked independently. Signing the NetEase session out (or rotating the cookie) invalidates it upstream, and `NCM_BEARER_MUSIC_U_AUTH=off` disables the whole branch.
+- A JWE access token carries the same jar, so both modes have the same blast radius. For anything shared with other people, use the OAuth flow.
 
 ---
 

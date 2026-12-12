@@ -1,12 +1,11 @@
 import {
   createMcpHandler,
   getOAuthProtectedResourceMetadataUrl,
-  requireBearerAuth,
   type McpRequestContext,
 } from '@modelcontextprotocol/server'
 
 import { SCOPES, mcpResourceUrl } from '@/lib/config'
-import { accessTokenVerifier } from '@/lib/oauth/verifier'
+import { accessTokenVerifier, bearerAuthGate } from '@/lib/auth/bearer-music-u'
 import { createServer, sessionFromAuthInfo } from '@/lib/mcp/server'
 
 export const runtime = 'nodejs'
@@ -25,7 +24,7 @@ const handler = createMcpHandler((ctx: McpRequestContext) =>
   createServer(sessionFromAuthInfo(ctx.authInfo, ctx.requestInfo ?? new Request(resourceUrl))),
 )
 
-const gate = requireBearerAuth({
+const gate = bearerAuthGate({
   verifier: accessTokenVerifier,
   requiredScopes: [SCOPES.read],
   expectedResource: resourceUrl,

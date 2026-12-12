@@ -9,7 +9,18 @@
  * Because the login step needs a human (QR scan or credentials), it uses the
  * `NCM_E2E_JAR` escape hatch: when that variable holds a NetEase cookie string the
  * script posts it to /api/auth/complete exactly as the browser would.
+ *
+ * The Bearer MUSIC_U section needs a deployment configured with a narrowed scope, so it
+ * starts a second `next start` instance from the same build on a free port. That keeps
+ * `npm run e2e` self-contained; the main server receives no extra environment.
  */
+
+import { spawn } from 'node:child_process'
+import { createServer as createNetServer } from 'node:net'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 const args = process.argv.slice(2)
 const baseIndex = args.indexOf('--base')
@@ -53,6 +64,133 @@ async function pkcePair() {
   const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier))
   const challenge = Buffer.from(digest).toString('base64url')
   return { verifier, challenge }
+}
+
+/** One MCP POST, returning the status, headers, raw body and decoded JSON/SSE payload. */
+async function mcpRequest(token, method, params, base = BASE) {
+  const response = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e6), method, params }),
+  })
+  const text = await response.text()
+  // The modern endpoint may answer as SSE; pull the data line out. Auth/scope failures
+  // answer as plain JSON, so fall back to parsing the raw body.
+  const dataLine = text
+    .split('\n')
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).trim())
+    .pop()
+  let body = null
+  if (dataLine) {
+    try {
+      body = JSON.parse(dataLine)
+    } catch {
+      body = null
+    }
+  } else if (text.trim().startsWith('{')) {
+    try {
+      body = JSON.parse(text)
+    } catch {
+      body = null
+    }
+  }
+  return { status: response.status, headers: response.headers, raw: text, body }
+}
+
+/** An ephemeral loopback port, so the auxiliary server never collides with `npm start`. */
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = createNetServer()
+    server.unref()
+    server.on('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address()
+      const port = typeof address === 'object' && address ? address.port : 0
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+/**
+ * Run `next start` from this checkout with extra environment, wait for /healthz, then
+ * run the callback and tear the process down. Used only for settings that are
+ * deployment-wide, such as NCM_BEARER_MUSIC_U_SCOPES.
+ */
+async function withAuxServer(extraEnv, run) {
+  const port = await freePort()
+  const base = `http://127.0.0.1:${port}`
+  const child = spawn(
+    process.execPath,
+    [
+      join(REPO_ROOT, 'node_modules/next/dist/bin/next'),
+      'start',
+      '--hostname',
+      '127.0.0.1',
+      '--port',
+      String(port),
+    ],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        NEXT_TELEMETRY_DISABLED: '1',
+        NCM_DEV_ORIGIN: base,
+        // The JWE path is not exercised on the auxiliary server; this only keeps a
+        // production `next start` from refusing to boot when the caller did not export a
+        // secret. It is not a production credential.
+        NCM_TOKEN_SECRET: process.env.NCM_TOKEN_SECRET || 'ncm-mcp-e2e-auxiliary-secret',
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  )
+
+  let output = ''
+  child.stdout?.on('data', (chunk) => {
+    output += chunk.toString()
+  })
+  child.stderr?.on('data', (chunk) => {
+    output += chunk.toString()
+  })
+
+  try {
+    const startedAt = Date.now()
+    for (;;) {
+      if (child.exitCode !== null) {
+        throw new Error(`auxiliary server exited early (${child.exitCode}): ${output.slice(-400)}`)
+      }
+      try {
+        const health = await fetch(`${base}/healthz`)
+        if (health.ok) break
+      } catch {
+        // Not listening yet.
+      }
+      if (Date.now() - startedAt > 30000) {
+        throw new Error(`auxiliary server did not become healthy: ${output.slice(-400)}`)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+    return await run(base)
+  } finally {
+    if (child.exitCode === null) {
+      child.kill('SIGTERM')
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          if (child.exitCode === null) child.kill('SIGKILL')
+          resolve()
+        }, 5000)
+        child.once('exit', () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    }
+  }
 }
 
 /**
@@ -308,25 +446,7 @@ async function main() {
 
   section('8. Authenticated MCP calls')
   const accessToken = refreshedBody.access_token ?? tokens.access_token
-  const mcpCall = async (method, params) => {
-    const response = await fetch(`${BASE}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-        authorization: `Bearer ${accessToken}`,
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e6), method, params }),
-    })
-    const text = await response.text()
-    // The modern endpoint may answer as SSE; pull the data line out.
-    const dataLine = text
-      .split('\n')
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trim())
-      .pop()
-    return { status: response.status, raw: text, body: dataLine ? JSON.parse(dataLine) : null }
-  }
+  const mcpCall = (method, params) => mcpRequest(accessToken, method, params)
 
   const list = await mcpCall('tools/list', {})
   check('tools/list succeeds with a token', list.status === 200, `status ${list.status}`)
@@ -578,24 +698,7 @@ async function main() {
   const uidlessToken = await mintTokenForJar(clientId, uidlessJar)
   check('a uid-less token can be minted over a MUSIC_U jar', typeof uidlessToken === 'string')
 
-  const callWith = async (token, method, params) => {
-    const response = await fetch(`${BASE}/mcp`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-        authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e6), method, params }),
-    })
-    const text = await response.text()
-    const dataLine = text
-      .split('\n')
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.slice(5).trim())
-      .pop()
-    return { status: response.status, body: dataLine ? JSON.parse(dataLine) : null }
-  }
+  const callWith = (token, method, params) => mcpRequest(token, method, params)
 
   const playlists = await callWith(uidlessToken, 'tools/call', {
     name: 'ncm_my_playlists',
@@ -642,6 +745,191 @@ async function main() {
       statusText.slice(0, 220),
     )
   }
+
+  section('12. Bearer MUSIC_U extended authentication')
+  // A synthetic cookie value: long enough, and only base64url/hex characters. It never
+  // reaches NetEase as a valid session, but authentication and dispatch are deterministic.
+  const syntheticMusicU = 'ncm-mcp-e2e-synthetic-music-u-cookie-value-0123456789abcdef'
+  check(
+    'the synthetic MUSIC_U has the expected shape',
+    /^[A-Za-z0-9_-]{32,1024}$/.test(syntheticMusicU),
+    `${syntheticMusicU.length} chars`,
+  )
+
+  const musicUList = await mcpRequest(syntheticMusicU, 'tools/list', {})
+  const musicUTools = musicUList.body?.result?.tools ?? []
+  check(
+    'a MUSIC_U bearer passes tools/list',
+    musicUList.status === 200 && musicUTools.length >= 20,
+    `status ${musicUList.status}, ${musicUTools.length} tools`,
+  )
+  check(
+    'the MUSIC_U bearer sees the same tool list as a JWE token',
+    musicUTools.length === tools.length,
+    `${musicUTools.length} vs ${tools.length}`,
+  )
+
+  const readProbeName = musicUTools.some((tool) => tool.name === 'ncm_list_endpoints')
+    ? 'ncm_list_endpoints'
+    : musicUTools.some((tool) => tool.name === 'ncm_search')
+      ? 'ncm_search'
+      : null
+  if (readProbeName === 'ncm_list_endpoints') {
+    const readCall = await mcpRequest(syntheticMusicU, 'tools/call', {
+      name: 'ncm_list_endpoints',
+      arguments: { filter: 'song_detail', pageSize: 5 },
+    })
+    const readText = readCall.body?.result?.content?.[0]?.text ?? ''
+    check(
+      'a MUSIC_U bearer runs a read tool',
+      readCall.status === 200 &&
+        Boolean(readCall.body?.result) &&
+        readCall.body?.result?.isError !== true &&
+        /song_detail/.test(readText),
+      readText.slice(0, 140),
+    )
+  } else if (readProbeName) {
+    // The meta toolset was disabled on this deployment; any read tool still proves the
+    // bearer was accepted and dispatched.
+    const readCall = await mcpRequest(syntheticMusicU, 'tools/call', {
+      name: readProbeName,
+      arguments: { keywords: 'test' },
+    })
+    check(
+      'a MUSIC_U bearer reaches a read tool',
+      readCall.status === 200 && Boolean(readCall.body?.result),
+      JSON.stringify(readCall.body).slice(0, 140),
+    )
+  } else {
+    console.log('  --   no read tool available to probe')
+  }
+
+  if (musicUTools.some((tool) => tool.name === 'ncm_about')) {
+    const about = await mcpRequest(syntheticMusicU, 'tools/call', { name: 'ncm_about', arguments: {} })
+    const aboutText = about.body?.result?.content?.[0]?.text ?? ''
+    check(
+      'a default MUSIC_U bearer is granted both scopes',
+      /^Scopes: ncm:read ncm:write$/m.test(aboutText),
+      aboutText.slice(0, 180),
+    )
+  } else {
+    console.log('  --   meta toolset disabled, skipping the default-scope probe')
+  }
+
+  if (musicUTools.some((tool) => tool.name === 'ncm_my_playlists')) {
+    const lazyUid = await mcpRequest(syntheticMusicU, 'tools/call', {
+      name: 'ncm_my_playlists',
+      arguments: { pageSize: 2 },
+    })
+    const lazyUidText = lazyUid.body?.result?.content?.[0]?.text ?? ''
+    check(
+      'the MUSIC_U bearer resolves its uid lazily instead of at authentication time',
+      lazyUid.status === 200 &&
+        Boolean(lazyUid.body?.result) &&
+        !/No account id in this session/i.test(lazyUidText),
+      lazyUidText.slice(0, 180),
+    )
+  } else {
+    console.log('  --   library toolset disabled, skipping the lazy-uid probe')
+  }
+
+  const tooShort = await mcpRequest('too-short', 'tools/list', {})
+  check(
+    'a too-short bearer gets 401 invalid_token',
+    tooShort.status === 401 && tooShort.body?.error === 'invalid_token',
+    `status ${tooShort.status} ${JSON.stringify(tooShort.body).slice(0, 120)}`,
+  )
+  check(
+    'the MUSIC_U 401 keeps the PRM discovery challenge',
+    (tooShort.headers.get('www-authenticate') ?? '').includes('resource_metadata='),
+    tooShort.headers.get('www-authenticate') ?? '',
+  )
+
+  const spaced = await json(`${BASE}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${syntheticMusicU} trailing-garbage`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  })
+  check(
+    'a bearer with a whitespace tail is 401 invalid_token',
+    spaced.response.status === 401 && spaced.body?.error === 'invalid_token',
+    `status ${spaced.response.status} ${JSON.stringify(spaced.body).slice(0, 120)}`,
+  )
+
+  const jweShape = await mcpRequest('aaaa.bbbb.cccc.dddd.eeee', 'tools/list', {})
+  check(
+    'a JWE-shaped token never falls back to the MUSIC_U branch',
+    jweShape.status === 401 && jweShape.body?.error === 'invalid_token',
+    `status ${jweShape.status}`,
+  )
+
+  section('13. NCM_BEARER_MUSIC_U_SCOPES=ncm:read narrows a MUSIC_U bearer')
+  await withAuxServer({ NCM_BEARER_MUSIC_U_SCOPES: 'ncm:read' }, async (auxBase) => {
+    const scopedList = await mcpRequest(syntheticMusicU, 'tools/list', {}, auxBase)
+    const scopedTools = scopedList.body?.result?.tools ?? []
+    check(
+      'the scoped server still accepts a MUSIC_U bearer for reads',
+      scopedList.status === 200 && scopedTools.length > 0,
+      `status ${scopedList.status}`,
+    )
+
+    if (scopedTools.some((tool) => tool.name === 'ncm_about')) {
+      const scopedAbout = await mcpRequest(
+        syntheticMusicU,
+        'tools/call',
+        { name: 'ncm_about', arguments: {} },
+        auxBase,
+      )
+      const scopedAboutText = scopedAbout.body?.result?.content?.[0]?.text ?? ''
+      check(
+        'NCM_BEARER_MUSIC_U_SCOPES=ncm:read grants read only',
+        /^Scopes: ncm:read$/m.test(scopedAboutText) && !/ncm:write/.test(scopedAboutText),
+        scopedAboutText.slice(0, 180),
+      )
+    }
+
+    const writeProbe = [
+      { name: 'ncm_daily_signin', arguments: {} },
+      { name: 'ncm_like_song', arguments: { id: 347230 } },
+      { name: 'ncm_follow_user', arguments: { id: 32953014 } },
+    ].find((candidate) => scopedTools.some((tool) => tool.name === candidate.name))
+    if (!writeProbe) {
+      console.log('  --   no write tool enabled, skipping the scope check')
+      return
+    }
+
+    const denied = await mcpRequest(
+      syntheticMusicU,
+      'tools/call',
+      { name: writeProbe.name, arguments: writeProbe.arguments },
+      auxBase,
+    )
+    const challengeHeader = denied.headers.get('www-authenticate') ?? ''
+    check(
+      `a write tool returns insufficient_scope with ncm:read only (${writeProbe.name})`,
+      denied.status === 403 && denied.body?.error === 'insufficient_scope',
+      `status ${denied.status} ${JSON.stringify(denied.body).slice(0, 140)}`,
+    )
+    check(
+      'the scope challenge asks for ncm:write',
+      /scope="[^"]*ncm:write/.test(challengeHeader),
+      challengeHeader,
+    )
+  })
+
+  section('14. NCM_BEARER_MUSIC_U_AUTH=off disables the branch')
+  await withAuxServer({ NCM_BEARER_MUSIC_U_AUTH: 'off' }, async (auxBase) => {
+    const disabled = await mcpRequest(syntheticMusicU, 'tools/list', {}, auxBase)
+    check(
+      'a MUSIC_U bearer is rejected when the branch is off',
+      disabled.status === 401 && disabled.body?.error === 'invalid_token',
+      `status ${disabled.status} ${JSON.stringify(disabled.body).slice(0, 120)}`,
+    )
+  })
 
   const bogus = await fetch(`${BASE}/mcp`, {
     method: 'POST',
